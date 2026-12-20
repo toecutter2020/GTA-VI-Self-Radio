@@ -54,7 +54,7 @@ static ARTIST_KEY: AtomicUsize = AtomicUsize::new(0);
 static TITLE_OBJ: AtomicUsize = AtomicUsize::new(0);
 static ARTIST_OBJ: AtomicUsize = AtomicUsize::new(0);
 static NAME_OBJ: AtomicUsize = AtomicUsize::new(0);
-static EXTRA_NAME_OBJ: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static EXTRA_NAME_OBJ: [AtomicUsize; crate::setup::MAX_EXTRA] = [const { AtomicUsize::new(0) }; crate::setup::MAX_EXTRA];
 /// The template station's name key (its wheel row's text key; set by setup::install_row): see resolve_hook.
 pub static MODEL_NAME_KEY: AtomicU32 = AtomicU32::new(0);
 pub static TITLE_BUF: AtomicUsize = AtomicUsize::new(0);
@@ -247,12 +247,13 @@ pub unsafe fn install(image: usize, name_buf: usize) -> Result<(usize, usize, us
     NAME_OBJ.store(nobj, Ordering::SeqCst);
     // Dedicated immutable text objects and buffers in unused space in the
     // existing allocation. The song buffers end at +0x500.
-    for (i, name) in ["Vice City Hits", "GTA IV Hits"].iter().enumerate() {
+    for (i, dir) in crate::setup::dirs().iter().skip(1).enumerate() {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
         let obj = data + 0x50 + i * 0x10;
         let buf = data + 0x500 + i * BUF_MAX;
         std::ptr::write_unaligned(obj as *mut usize, vt);
         std::ptr::write_unaligned((obj + 8) as *mut usize, buf);
-        write_buf(buf, name);
+        write_buf(buf, &name);
         EXTRA_NAME_OBJ[i].store(obj, Ordering::Release);
     }
     // code: trampolines + thunks within rel32 reach of the image

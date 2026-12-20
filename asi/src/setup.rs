@@ -30,9 +30,28 @@ const ROW_SCAN_SHA256: [u8; 32] = [
 const NO_TEXT: u32 = 0xa4cb4487;
 const ROW_SIZE: usize = 0x18;
 
-pub const EXTRA_NAME_KEYS: [u32; 2] = [0x8bce7131, 0x8bce7132];
-pub const EXTRA_HASH: [u32;2] = [0x8bce7121,0x8bce7122];
-pub static EXTRA: [AtomicUsize;2] = [AtomicUsize::new(0),AtomicUsize::new(0)];
+pub const MAX_EXTRA: usize = 5;
+pub const EXTRA_NAME_KEYS: [u32; MAX_EXTRA] = [0x8bce7131,0x8bce7132,0x8bce7133,0x8bce7134,0x8bce7135];
+pub const EXTRA_HASH: [u32; MAX_EXTRA] = [0x8bce7121,0x8bce7122,0x8bce7123,0x8bce7124,0x8bce7125];
+pub static EXTRA: [AtomicUsize; MAX_EXTRA] = [const { AtomicUsize::new(0) }; MAX_EXTRA];
+static DIRS: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+pub fn dirs() -> &'static [std::path::PathBuf] {
+    DIRS.get_or_init(|| {
+        let root = crate::our_dir().join("User Music");
+        let _ = std::fs::create_dir_all(&root);
+        let mut extra: Vec<_> = std::fs::read_dir(&root).into_iter().flatten().filter_map(Result::ok)
+            .filter(|e| e.file_type().map_or(false, |t| t.is_dir()))
+            .map(|e| e.path()).filter(|p| std::fs::read_dir(p).into_iter().flatten().filter_map(Result::ok)
+                .any(|e| e.path().is_file() && e.path().extension().and_then(|x| x.to_str()).map_or(false, |x| x.eq_ignore_ascii_case("mp3")))).collect();
+        extra.sort_by_key(|p| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase());
+        if extra.len() > MAX_EXTRA { log("custom station limit reached; extra folders ignored"); }
+        extra.truncate(MAX_EXTRA);
+        let mut all = vec![root]; all.extend(extra); all
+    })
+}
+pub fn clones() -> impl Iterator<Item=usize> {
+    std::iter::once(CLONE.load(Ordering::Acquire)).chain(EXTRA.iter().map(|c| c.load(Ordering::Acquire)))
+}
 pub static CLONE: AtomicUsize = AtomicUsize::new(0);
 /// The template station (VCRR) the clone was made from.
 pub static TEMPLATE_AT: AtomicUsize = AtomicUsize::new(0);
@@ -75,24 +94,22 @@ pub unsafe fn add_station(r: usize) -> Result<usize, String> {
     add_one(r, RC_HASH, &CLONE)
 }
 pub unsafe fn add_extras(r: usize) {
- for i in 0..2 { if let Err(e) = add_one(r, EXTRA_HASH[i], &EXTRA[i]) { log(&format!("extra station {i}: {e}")); } }
- // The wheel displays these appended slots in reverse order. Swap only our
- // outer two entries, leaving station identities and audio pointers intact.
+ let mut added = 1;
+ for i in 0..dirs().len().saturating_sub(1) {
+     if find_in_list(r, EXTRA_HASH[i]).is_some() { log("extra station hash already present; stopping registration"); break; }
+     match add_one(r, EXTRA_HASH[i], &EXTRA[i]) { Ok(_) => added += 1, Err(e) => { log(&format!("extra station {i}: {e}")); break; } }
+ }
  let wheel = wheel_count(r) as usize;
- if wheel >= 3 {
+ if wheel >= added {
      let l = r + O_LIST;
-     let first = l + 8 * (wheel - 3);
-     let middle = l + 8 * (wheel - 2);
-     let last = l + 8 * (wheel - 1);
-     let a = CLONE.load(Ordering::Acquire);
-     let b = EXTRA[0].load(Ordering::Acquire);
-     let c = EXTRA[1].load(Ordering::Acquire);
-     if a != 0 && b != 0 && c != 0 && rq(first) == a && rq(middle) == b && rq(last) == c {
-         wq(first, c); wq(last, a); set_changed(r);
-         log("custom station wheel order reversed");
+     let start = wheel - added;
+     if clones().take(added).enumerate().all(|(i,c)| c != 0 && rq(l+8*(start+i)) == c) {
+         for i in 0..added/2 { let a=l+8*(start+i); let b=l+8*(wheel-1-i); let x=rq(a); wq(a,rq(b)); wq(b,x); }
+         set_changed(r);
      }
  }
 }
+
 unsafe fn add_one(r: usize, hash: u32, target: &AtomicUsize) -> Result<usize,String> {
     if let Some((_, t)) = find_in_list(r, TEMPLATE) { TEMPLATE_AT.store(t, Ordering::SeqCst); }
     if let Some((i, s)) = find_in_list(r, hash) { target.store(s, Ordering::SeqCst); log(&format!("custom station already in the list at {i} ({s:#x})")); return Ok(s); }
@@ -100,7 +117,7 @@ unsafe fn add_one(r: usize, hash: u32, target: &AtomicUsize) -> Result<usize,Str
     let ok = rq(tpl) == tpl && rq(tpl + 0x18) == tpl + 0x20 && rq(tpl + 0x190) == tpl + 0x198 && rq(tpl + 0x268) == tpl + 0x270;
     if !ok { return Err("template self pointers do not match the known layout".into()); }
     let count = station_count(r) as usize; let wheel = wheel_count(r) as usize;
-    if !(100..255).contains(&count) || !(20..=26).contains(&wheel) { return Err(format!("unexpected count {count} / wheel {wheel}")); }
+    if !(100..255).contains(&count) || !(20..=29).contains(&wheel) { return Err(format!("unexpected count {count} / wheel {wheel}")); }
     let asset = rq(tpl + ST_ASSET);
     let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
     if page == 0 { return Err("VirtualAlloc failed".into()); }

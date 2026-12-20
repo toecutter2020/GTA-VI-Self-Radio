@@ -365,8 +365,7 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
 unsafe fn replace(wp: usize) {
     let sid = core::ptr::read_unaligned((wp + WP_SOUND_ID) as *const u16);
     if sid == 0xffff { return; }
-    let clones = [CLONE.load(Ordering::Acquire), crate::setup::EXTRA[0].load(Ordering::Acquire), crate::setup::EXTRA[1].load(Ordering::Acquire)];
-    let Some(clone) = clones.into_iter().find(|&c| c != 0 && core::ptr::read_unaligned((c + ST_SOUND_ID) as *const u16) == sid) else { return; };
+    let Some(clone) = crate::setup::clones().find(|&c| c != 0 && core::ptr::read_unaligned((c + ST_SOUND_ID) as *const u16) == sid) else { return; };
     let image = IMAGE.load(Ordering::Relaxed);
     let g = rq(image + G_OUT); if g == 0 { return; }
     let ob = rq(g + OUT_BUFS); if ob == 0 { return; }

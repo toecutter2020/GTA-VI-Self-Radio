@@ -41,7 +41,7 @@ fn build_stub(page: usize) -> Vec<u8> {
     };
     let mut b: Vec<u8> = Vec::new();
     let mut jumps = Vec::new();
-    for off in [0x100usize,0x108] { rip(&mut b, &[0x48,0x3b,0x0d],page+off); b.extend_from_slice(&[0x74,0]); jumps.push(b.len()-1); }
+    for off in (0..crate::setup::MAX_EXTRA).map(|i| 0x200 + 8*i) { rip(&mut b, &[0x48,0x3b,0x0d],page+off); b.extend_from_slice(&[0x74,0]); jumps.push(b.len()-1); }
     rip(&mut b, &[0x48, 0x3b, 0x0d], page + D_CLONE);          // cmp rcx, [rip+clone]
     b.extend_from_slice(&[0x75, 0]); let jne_at = b.len() - 1;  // jne tramp
     let block = b.len(); for j in jumps { b[j]=(block-j-1) as u8; }
@@ -133,14 +133,14 @@ mod tests {
     }
 }
 
-pub unsafe fn guard_extra(hash:u32, clone:usize)->Result<(),String>{ let p=GUARD.load(Ordering::SeqCst); if p==0{return Err("guard unavailable".into());} let i=crate::setup::EXTRA_HASH.iter().position(|&h|h==hash).ok_or("unknown hash")?; std::ptr::write_volatile((p+0x100+8*i) as *mut u64,clone as u64); Ok(()) }
+pub unsafe fn guard_extra(hash:u32, clone:usize)->Result<(),String>{ let p=GUARD.load(Ordering::SeqCst); if p==0{return Err("guard unavailable".into());} let i=crate::setup::EXTRA_HASH.iter().position(|&h|h==hash).ok_or("unknown hash")?; std::ptr::write_volatile((p+0x200+8*i) as *mut u64,clone as u64); Ok(()) }
 
 // Only enable extra carriers once the replacement mixer is installed.
 pub fn pass_extras(pass: bool) {
     let page = GUARD.load(Ordering::SeqCst);
     if page == 0 { return; }
-    for i in 0..2 {
+    for i in 0..crate::setup::MAX_EXTRA {
         let clone = crate::setup::EXTRA[i].load(Ordering::SeqCst);
-        unsafe { std::ptr::write_volatile((page + 0x100 + 8*i) as *mut u64, if pass { 1 } else { clone as u64 }); }
+        unsafe { std::ptr::write_volatile((page + 0x200 + 8*i) as *mut u64, if pass { 1 } else { clone as u64 }); }
     }
 }

@@ -176,8 +176,7 @@ pub fn run(base: usize) {
         if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) { crate::log(&format!("local MF: {e}")); CoUninitialize(); return; }
     }
     crate::pad::start();
-    let dirs = [dir.clone(), dir.join("Vice City Hits"), dir.join("GTA IV Hits")];
-    for d in &dirs { let _ = std::fs::create_dir_all(d); }
+    let dirs = crate::setup::dirs();
     type Pending = Option<(Vec<PathBuf>, usize, std::thread::JoinHandle<Result<Vec<f32>, String>>)>;
     let mut states: Vec<(Vec<PathBuf>, usize, usize, Vec<f32>, Pending)> = dirs.iter().map(|d| (tracks(d), 0, 0, Vec::new(), None)).collect();
     let mut selected = None::<usize>;
@@ -197,7 +196,7 @@ pub fn run(base: usize) {
         }
         unsafe { crate::icon::keep(base); }
         let r = crate::game::radio_object(base);
-        let clones = [crate::setup::CLONE.load(Ordering::Acquire), crate::setup::EXTRA[0].load(Ordering::Acquire), crate::setup::EXTRA[1].load(Ordering::Acquire)];
+        let clones: Vec<_> = crate::setup::clones().take(dirs.len()).collect();
         let tuned = if r != 0 && crate::game::radio_on(r) { unsafe { crate::game::player_station(base,r) } } else { 0 };
         let next = clones.iter().position(|&c| c != 0 && c == tuned).filter(|_| crate::inject::installed());
         let skips = crate::pad::take();
