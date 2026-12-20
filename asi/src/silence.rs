@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 pub const FN_CREATE_STREAM: usize = 0x245e150;
 pub(crate) const PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53]; // push r14; push rsi; push rdi; push rbp; push rbx
 const KEEP_RET: usize = 0;                                       // return address to pass through; 0 = block all
-const MAGIC: u64 = u64::from_le_bytes(*b"VIRSIL01");
+const MAGIC: u64 = u64::from_le_bytes(*b"VIRSIL02");
 // guard page layout
 const D_MAGIC: usize = 0x00; const D_CLONE: usize = 0x08; const D_KEEP: usize = 0x10; const D_CONT: usize = 0x18;
 const D_BLOCKED: usize = 0x20; const D_PASSED: usize = 0x28; const D_LAST: usize = 0x30; const CODE: usize = 0x40;
@@ -40,8 +40,11 @@ fn build_stub(page: usize) -> Vec<u8> {
         b.extend_from_slice(&((target as i64 - next as i64) as i32).to_le_bytes());
     };
     let mut b: Vec<u8> = Vec::new();
+    let mut jumps = Vec::new();
+    for off in [0x100usize,0x108] { rip(&mut b, &[0x48,0x3b,0x0d],page+off); b.extend_from_slice(&[0x74,0]); jumps.push(b.len()-1); }
     rip(&mut b, &[0x48, 0x3b, 0x0d], page + D_CLONE);          // cmp rcx, [rip+clone]
     b.extend_from_slice(&[0x75, 0]); let jne_at = b.len() - 1;  // jne tramp
+    let block = b.len(); for j in jumps { b[j]=(block-j-1) as u8; }
     rip(&mut b, &[0x48, 0x8b, 0x05], page + D_KEEP);           // mov rax, [rip+keep]
     b.extend_from_slice(&[0x48, 0x39, 0x04, 0x24]);             // cmp [rsp], rax
     b.extend_from_slice(&[0x74, 0]); let je_at = b.len() - 1;   // je pass
@@ -129,3 +132,5 @@ mod tests {
         println!("STUB {}", b.iter().map(|x| format!("{x:02x}")).collect::<String>());
     }
 }
+
+pub unsafe fn guard_extra(hash:u32, clone:usize)->Result<(),String>{ let p=GUARD.load(Ordering::SeqCst); if p==0{return Err("guard unavailable".into());} let i=crate::setup::EXTRA_HASH.iter().position(|&h|h==hash).ok_or("unknown hash")?; std::ptr::write_volatile((p+0x100+8*i) as *mut u64,clone as u64); Ok(()) }

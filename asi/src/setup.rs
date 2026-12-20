@@ -1,4 +1,4 @@
-﻿//! Step 2: the v1 recipe in-process. Clone an idle wheel station (VCRR by default) into our own page as the "Spotify"
+//! Step 2: the v1 recipe in-process. Clone an idle wheel station (VCRR by default) into our own page as the "Spotify"
 //! station, and give it a wheel row of its own. What the clone's music streams do is silence.rs's and inject.rs's
 //! business.
 //! The row: the wheel's UI table (radio object +8, rows {u32 hash, u32 text key, u64 icon key, u32, u32}, u16 count at
@@ -30,6 +30,8 @@ const ROW_SCAN_SHA256: [u8; 32] = [
 const NO_TEXT: u32 = 0xa4cb4487;
 const ROW_SIZE: usize = 0x18;
 
+pub const EXTRA_HASH: [u32;2] = [0x8bce7121,0x8bce7122];
+pub static EXTRA: [AtomicUsize;2] = [AtomicUsize::new(0),AtomicUsize::new(0)];
 pub static CLONE: AtomicUsize = AtomicUsize::new(0);
 /// The template station (VCRR) the clone was made from.
 pub static TEMPLATE_AT: AtomicUsize = AtomicUsize::new(0);
@@ -69,13 +71,19 @@ pub unsafe fn ui_ready(r: usize) -> bool {
 
 /// Clone the template into a fresh page and insert it at the end of the wheel. Returns the clone address.
 pub unsafe fn add_station(r: usize) -> Result<usize, String> {
+    add_one(r, RC_HASH, &CLONE)
+}
+pub unsafe fn add_extras(r: usize) {
+ for i in 0..2 { if let Err(e) = add_one(r, EXTRA_HASH[i], &EXTRA[i]) { log(&format!("extra station {i}: {e}")); } }
+}
+unsafe fn add_one(r: usize, hash: u32, target: &AtomicUsize) -> Result<usize,String> {
     if let Some((_, t)) = find_in_list(r, TEMPLATE) { TEMPLATE_AT.store(t, Ordering::SeqCst); }
-    if let Some((i, s)) = find_in_list(r, RC_HASH) { CLONE.store(s, Ordering::SeqCst); log(&format!("custom station already in the list at {i} ({s:#x})")); return Ok(s); }
+    if let Some((i, s)) = find_in_list(r, hash) { target.store(s, Ordering::SeqCst); log(&format!("custom station already in the list at {i} ({s:#x})")); return Ok(s); }
     let (ti, tpl) = find_in_list(r, TEMPLATE).ok_or("template station (VCRR) not in the list")?;
     let ok = rq(tpl) == tpl && rq(tpl + 0x18) == tpl + 0x20 && rq(tpl + 0x190) == tpl + 0x198 && rq(tpl + 0x268) == tpl + 0x270;
     if !ok { return Err("template self pointers do not match the known layout".into()); }
     let count = station_count(r) as usize; let wheel = wheel_count(r) as usize;
-    if !(100..255).contains(&count) || !(20..=24).contains(&wheel) { return Err(format!("unexpected count {count} / wheel {wheel}")); }
+    if !(100..255).contains(&count) || !(20..=26).contains(&wheel) { return Err(format!("unexpected count {count} / wheel {wheel}")); }
     let asset = rq(tpl + ST_ASSET);
     let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
     if page == 0 { return Err("VirtualAlloc failed".into()); }
@@ -98,12 +106,13 @@ pub unsafe fn add_station(r: usize) -> Result<usize, String> {
     st[0x350..0x360].fill(0); st[0x368..0x3a0].fill(0); wq(page + 0x3a0, 0xbff0000000000000);
     st[0x3e7..0x60a].fill(0); wd(page + ST_SLOT, 0xffffffff);
     // asset: our hash, no tracks, no refs
-    wd(page + AS_OFF + 8, RC_HASH);
+    wd(page + AS_OFF + 8, hash);
     if alen > 0x48 { wd(page + AS_OFF + 0x3c, 0); a[0x40..alen].fill(0); }
     wd(page + AS_OFF + 0x38, 0); wd(page + AS_OFF + 0x14, 0xffffffff); a[0x18..0x40].fill(0);
     wd(page + AS_OFF + 0x2c, 0xffffffff); // no stereo submix effect (0 is not "none"; matters once the station plays, item 3)
     log(&format!("clone page {page:#x} from template wheel[{ti}] {tpl:#x} (asset {alen:#x} bytes)"));
-    CLONE.store(page, Ordering::SeqCst);   // before the insert: the hook must already know it
+    if hash != RC_HASH { crate::silence::guard_extra(hash, page)?; }
+    target.store(page, Ordering::SeqCst);   // before the insert: the hook must already know it
     // list insert: list[count] = list[wheel]; count+1; list[wheel] = clone; wheel+1; changed
     let l = r + O_LIST;
     wq(l + 8 * count, rq(l + 8 * wheel)); wd(r + O_COUNT, (count + 1) as u32);
@@ -127,6 +136,7 @@ unsafe extern "system" fn row_scan(rows: usize, count: u16, hash: u32, out: usiz
         #[cfg(feature = "dev")] ROW_ASKS.fetch_add(1, Ordering::Relaxed);
         copy_row(ours, out); return;
     }
+    if ours != 0 && EXTRA_HASH.contains(&hash) { copy_row(ours,out); wd(out,hash); return; }
     wd(out + 4, NO_TEXT);
 }
 

@@ -356,6 +356,7 @@ fn start_up() -> u32 { unsafe {
     
     // from here on: our icon slot (made once the game's station icons are loaded) and the covers in it, until an unload
     // asks us to stop (vi_link_stop -> QUIT)
+    if row { unsafe { setup::add_extras(r); } }
     local_player::run(base);
     while !QUIT.load(Ordering::SeqCst) {
         icon::keep(base); // 10 times a second: a new cover goes up within 0.1 s of being read
