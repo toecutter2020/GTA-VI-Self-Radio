@@ -54,7 +54,72 @@ unsafe fn decode(path: &Path) -> Result<Vec<f32>, String> {
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 { break; }
     }
     if out.is_empty() { return Err("empty track".into()); }
+    normalize(&mut out)?;
     Ok(out)
+}
+
+// BS.1770-style integrated loudness at 48 kHz, with 400 ms blocks,
+// 100 ms hops, absolute and relative gating. No extra dependencies.
+fn normalize(pcm: &mut [f32]) -> Result<(), String> {
+    const TARGET: f64 = -14.0;
+    const BLOCK: usize = 19200;
+    const HOP: usize = 4800;
+    // K-weighting: shelf followed by RLB high-pass, stereo independently.
+    let mut z = [[[0.0f64; 2]; 2]; 2];
+    let coeff = [
+        [1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585],
+        [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621],
+    ];
+    let mut ring = [0.0f64; 4];
+    let mut energy = 0.0f64;
+    let mut blocks = Vec::new();
+    let mut peak = 0.0f64;
+    let mut total = 0.0f64;
+    let mut count = 0usize;
+    for (i, frame) in pcm.chunks_exact(2).enumerate() {
+        if i % 48000 == 0 && quit() { return Err("stopped".into()); }
+        let mut power = 0.0;
+        for c in 0..2 {
+            let mut x = frame[c] as f64;
+            peak = peak.max(x.abs());
+            for k in 0..2 {
+                let b = coeff[k];
+                let y = b[0]*x + z[c][k][0];
+                z[c][k][0] = b[1]*x - b[3]*y + z[c][k][1];
+                z[c][k][1] = b[2]*x - b[4]*y;
+                x = y;
+            }
+            power += x*x;
+        }
+        energy += power;
+        total += power;
+        count += 1;
+        if count % HOP == 0 {
+            ring[(count/HOP-1)%4] = energy;
+            energy = 0.0;
+            if count >= BLOCK { blocks.push(ring.iter().sum::<f64>() / BLOCK as f64); }
+        }
+    }
+    if count == 0 || peak <= 1e-12 { return Ok(()); }
+    if blocks.is_empty() { blocks.push(total / count as f64); }
+    let absolute = 10.0f64.powf((-70.0 + 0.691)/10.0);
+    let mean = |threshold: f64| -> Option<f64> {
+        let (sum, n) = blocks.iter().filter(|&&v| v >= threshold)
+            .fold((0.0, 0usize), |(s,n), &v| (s+v,n+1));
+        if n == 0 { None } else { Some(sum/n as f64) }
+    };
+    let Some(first) = mean(absolute) else { return Ok(()); };
+    let Some(gated) = mean(absolute.max(first*0.1)) else { return Ok(()); };
+    let lufs = -0.691 + 10.0*gated.log10();
+    // Constant gain preserves dynamics. Limit boosts to 12 dB and sample
+    // peaks to -1 dBFS (headroom, not a true-peak limiter).
+    let gain = 10.0f64.powf(((TARGET-lufs).min(12.0))/20.0)
+        .min(10.0f64.powf(-1.0/20.0)/peak);
+    for (i, sample) in pcm.iter_mut().enumerate() {
+        if i % 96000 == 0 && quit() { return Err("stopped".into()); }
+        *sample = (*sample as f64 * gain) as f32;
+    }
+    Ok(())
 }
 
 // RandomState supplies a fresh, OS-seeded hash state for each shuffle.
