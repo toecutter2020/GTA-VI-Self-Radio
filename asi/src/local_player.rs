@@ -58,10 +58,37 @@ unsafe fn decode(path: &Path) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
+// Read once per game launch; invalid or missing settings retain defaults.
+struct AudioConfig { target: f64, max_gain: f64, peak: f64 }
+fn audio_config() -> &'static AudioConfig {
+    static CONFIG: std::sync::OnceLock<AudioConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let mut c = AudioConfig { target: -11.0, max_gain: 15.0, peak: -1.0 };
+        if let Ok(contents) = std::fs::read_to_string(crate::our_dir().join("SelfRadio.ini")) {
+            let mut audio = false;
+            for line in contents.trim_start_matches('\u{feff}').lines() {
+                let line = line.split([';', '#']).next().unwrap_or("").trim();
+                if line.starts_with('[') { audio = line.eq_ignore_ascii_case("[Audio]"); continue; }
+                if !audio { continue; }
+                let Some((key, value)) = line.split_once('=') else { continue; };
+                let Ok(v) = value.trim().parse::<f64>() else { continue; };
+                if !v.is_finite() { continue; }
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "targetlufs" if (-30.0..=-5.0).contains(&v) => c.target = v,
+                    "maxgaindb" if (0.0..=24.0).contains(&v) => c.max_gain = v,
+                    "peakceilingdb" if (-12.0..=0.0).contains(&v) => c.peak = v,
+                    _ => {},
+                }
+            }
+        }
+        c
+    })
+}
+
 // BS.1770-style integrated loudness at 48 kHz, with 400 ms blocks,
 // 100 ms hops, absolute and relative gating. No extra dependencies.
 fn normalize(pcm: &mut [f32]) -> Result<(), String> {
-    const TARGET: f64 = -14.0;
+    let cfg = audio_config();
     const BLOCK: usize = 19200;
     const HOP: usize = 4800;
     // K-weighting: shelf followed by RLB high-pass, stereo independently.
@@ -111,10 +138,9 @@ fn normalize(pcm: &mut [f32]) -> Result<(), String> {
     let Some(first) = mean(absolute) else { return Ok(()); };
     let Some(gated) = mean(absolute.max(first*0.1)) else { return Ok(()); };
     let lufs = -0.691 + 10.0*gated.log10();
-    // Constant gain preserves dynamics. Limit boosts to 12 dB and sample
-    // peaks to -1 dBFS (headroom, not a true-peak limiter).
-    let gain = 10.0f64.powf(((TARGET-lufs).min(12.0))/20.0)
-        .min(10.0f64.powf(-1.0/20.0)/peak);
+    // Constant gain preserves dynamics; configurable boost and sample peak limits.
+    let gain = 10.0f64.powf(((cfg.target-lufs).min(cfg.max_gain))/20.0)
+        .min(10.0f64.powf(cfg.peak/20.0)/peak);
     for (i, sample) in pcm.iter_mut().enumerate() {
         if i % 96000 == 0 && quit() { return Err("stopped".into()); }
         *sample = (*sample as f64 * gain) as f32;
@@ -169,6 +195,7 @@ fn preload(path: PathBuf) -> std::thread::JoinHandle<Result<Vec<f32>, String>> {
 }
 
 pub fn run(base: usize) {
+    let _ = audio_config();
     let dir = crate::our_dir().join("User Music");
     let _ = std::fs::create_dir_all(&dir);
     unsafe {
