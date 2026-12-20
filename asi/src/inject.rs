@@ -1006,3 +1006,21 @@ pub(crate) fn pause_playing_spotify(limit: Duration) -> Option<bool> {
         Err(e) => { log(&format!("close: pausing Spotify failed: {e}")); None }
     }
 }
+
+// Single producer: local_player. The game mixer remains the sole reader.
+pub(crate) fn local_enable(on: bool) { FEED.store(on, Ordering::SeqCst); }
+pub(crate) fn local_space() -> usize {
+    let queued = W.load(Ordering::Acquire).wrapping_sub(R.load(Ordering::Acquire));
+    5760u32.saturating_sub(queued) as usize
+}
+pub(crate) fn local_push(data: &[f32]) {
+    if !feeding() { return; }
+    let mut w = W.load(Ordering::Relaxed);
+    for pair in data.chunks_exact(2).take(local_space()) {
+        let at = (w as usize & (NFR - 1)) * 2;
+        RING[at].store(pair[0].to_bits(), Ordering::Relaxed);
+        RING[at+1].store(pair[1].to_bits(), Ordering::Relaxed);
+        w = w.wrapping_add(1);
+    }
+    W.store(w, Ordering::Release);
+}

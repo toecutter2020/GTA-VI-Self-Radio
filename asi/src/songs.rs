@@ -237,7 +237,7 @@ pub unsafe fn install(image: usize, name_buf: usize) -> Result<(usize, usize, us
     std::ptr::write_unaligned(tobj as *mut usize, vt); std::ptr::write_unaligned((tobj + 8) as *mut usize, tbuf);
     std::ptr::write_unaligned(aobj as *mut usize, vt); std::ptr::write_unaligned((aobj + 8) as *mut usize, abuf);
     std::ptr::write_unaligned(nobj as *mut usize, vt); std::ptr::write_unaligned((nobj + 8) as *mut usize, name_buf);
-    write_buf(tbuf, "Spotify"); write_buf(abuf, "");
+    write_buf(tbuf, "Self Radio"); write_buf(abuf, "");
     TITLE_KEY.store(joaat("vi_radio_song_title") as usize, Ordering::SeqCst);
     ARTIST_KEY.store(joaat("vi_radio_song_artist") as usize, Ordering::SeqCst);
     TITLE_OBJ.store(tobj, Ordering::SeqCst); ARTIST_OBJ.store(aobj, Ordering::SeqCst); GEN.store(data + GEN_OFF, Ordering::SeqCst);

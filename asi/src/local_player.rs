@@ -1,0 +1,110 @@
+//! Offline MP3 playback, using the same Media Foundation API as files.rs.
+use std::{path::{Path, PathBuf}, sync::atomic::Ordering, time::{Duration, Instant}};
+use windows::{core::HSTRING, Win32::{Media::MediaFoundation::*, System::Com::*}};
+
+fn quit() -> bool { crate::QUIT.load(Ordering::SeqCst) }
+
+unsafe fn decode(path: &Path) -> Result<Vec<f32>, String> {
+    let e = |x: windows::core::Error| x.to_string();
+    let audio = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+    let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.to_string_lossy().as_ref()), None).map_err(e)?;
+    reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).map_err(e)?;
+    reader.SetStreamSelection(audio, true).map_err(e)?;
+    let ty = MFCreateMediaType().map_err(e)?;
+    ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(e)?;
+    ty.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(e)?;
+    reader.SetCurrentMediaType(audio, None, &ty).map_err(e)?;
+    let ty = reader.GetCurrentMediaType(audio).map_err(e)?;
+    let rate = ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(e)?;
+    let ch = ty.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(e)? as usize;
+    if !(8000..=48000).contains(&rate) || !(1..=2).contains(&ch) { return Err("unsupported MP3 format".into()); }
+    let mut out = Vec::new();
+    let mut index = 0u64;
+    let mut next = 0u64;
+    let mut prev = [0.0f32; 2];
+    loop {
+        if quit() { return Err("stopped".into()); }
+        let (mut flags, mut sample) = (0u32, None::<IMFSample>);
+        reader.ReadSample(audio, 0, None, Some(&mut flags), None, Some(&mut sample)).map_err(e)?;
+        if flags & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 { return Err("decoder format changed or failed".into()); }
+        if let Some(s) = sample {
+            let b = s.ConvertToContiguousBuffer().map_err(e)?;
+            let (mut p, mut len, mut max) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+            b.Lock(&mut p, Some(&mut max), Some(&mut len)).map_err(e)?;
+            let result = (|| -> Result<(), String> {
+                if len > max || len as usize % (4 * ch) != 0 || (len > 0 && (p.is_null() || p as usize % 4 != 0)) { return Err("invalid PCM".into()); }
+                if len == 0 { return Ok(()); }
+                for f in std::slice::from_raw_parts(p as *const f32, len as usize / 4).chunks_exact(ch) {
+                    let cur = [f[0], f[ch-1]];
+                    if !cur.iter().all(|x| x.is_finite()) { return Err("invalid sample".into()); }
+                    if index == 0 { prev = cur; }
+                    while next <= index * 48000 {
+                        let t = if index == 0 { 0.0 } else { (next - (index-1)*48000) as f32 / 48000.0 };
+                        for c in 0..2 { out.push((prev[c] + (cur[c]-prev[c])*t).clamp(-1.0, 1.0)); }
+                        next += rate as u64;
+                        if out.len() > 48000*2*60*15 { return Err("track exceeds 15 minute prototype limit".into()); }
+                    }
+                    prev = cur; index += 1;
+                }
+                Ok(())
+            })();
+            let unlocked = b.Unlock().map_err(e);
+            result?; unlocked?;
+        }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 { break; }
+    }
+    if out.is_empty() { return Err("empty track".into()); }
+    Ok(out)
+}
+
+fn tracks(dir: &Path) -> Vec<PathBuf> {
+    let mut list: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok)
+        .map(|e| e.path()).filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).map_or(false, |s| s.eq_ignore_ascii_case("mp3"))).collect();
+    list.sort(); list
+}
+
+pub fn run(base: usize) {
+    let dir = crate::our_dir().join("User Music");
+    let _ = std::fs::create_dir_all(&dir);
+    unsafe {
+        if let Err(e) = CoInitializeEx(None, COINIT_MULTITHREADED).ok() { crate::log(&format!("local COM: {e}")); return; }
+        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) { crate::log(&format!("local MF: {e}")); CoUninitialize(); return; }
+    }
+    crate::pad::start();
+    let mut list = tracks(&dir);
+    let (mut idx, mut pos) = (0usize, 0usize);
+    let mut pcm = Vec::new();
+    let mut last_scan = Instant::now();
+    let mut last_hits = crate::inject::HITS.load(Ordering::Relaxed);
+    let mut last_play = None::<Instant>;
+    while !quit() {
+        crate::icon::keep(base);
+        let hits = crate::inject::HITS.load(Ordering::Relaxed);
+        if hits != last_hits { last_hits = hits; last_play = Some(Instant::now()); }
+        let r = crate::game::radio_object(base);
+        let clone = crate::setup::CLONE.load(Ordering::Relaxed);
+        let tuned = r != 0 && clone != 0 && crate::game::radio_on(r) && unsafe { crate::game::player_station(base,r) } == clone;
+        let active = crate::inject::installed() && (tuned || last_play.map_or(false, |t| t.elapsed() < Duration::from_millis(600)));
+        let skips = crate::pad::take();
+        if !active { crate::inject::local_enable(false); std::thread::sleep(Duration::from_millis(20)); continue; }
+        if list.is_empty() && last_scan.elapsed() >= Duration::from_secs(2) { list = tracks(&dir); last_scan = Instant::now(); }
+        if list.is_empty() { unsafe { crate::songs::set_song("Add MP3 files to User Music", ""); } std::thread::sleep(Duration::from_millis(200)); continue; }
+        for (t, skip) in skips { if crate::pad::fresh(t) { idx = match skip { crate::pad::Skip::Next => (idx+1)%list.len(), crate::pad::Skip::Previous => (idx+list.len()-1)%list.len() }; pcm.clear(); pos=0; } }
+        if pcm.is_empty() {
+            crate::inject::local_enable(false);
+            match unsafe { decode(&list[idx]) } {
+                Ok(data) => { pcm=data; pos=0; unsafe { crate::songs::set_song(&list[idx].file_stem().unwrap_or_default().to_string_lossy(), ""); } }
+                Err(e) => { crate::log(&format!("local: {}: {e}", list[idx].display())); idx=(idx+1)%list.len(); std::thread::sleep(Duration::from_millis(250)); continue; }
+            }
+            continue;
+        }
+        crate::inject::local_enable(true);
+        let n = crate::inject::local_space().min((pcm.len()-pos)/2);
+        if n > 0 { crate::inject::local_push(&pcm[pos..pos+n*2]); pos += n*2; }
+        if pos == pcm.len() && crate::inject::local_space() >= 5505 { idx=(idx+1)%list.len(); pcm.clear(); pos=0; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    crate::inject::local_enable(false);
+    let _ = crate::pad::stop();
+    unsafe { let _ = MFShutdown(); CoUninitialize(); }
+}

@@ -27,6 +27,7 @@ pub mod icon;
 pub mod songs;
 pub mod silence;
 pub mod link;
+mod local_player;
 pub mod artists;
 pub mod dance;
 pub mod beat;
@@ -268,9 +269,9 @@ fn start_up() -> u32 { unsafe {
         if !booted && !matches!(scan, Scan::Nothing) {
             booted = true;
             // a just-updated version that keeps failing: the previous one is back from the next start (update.rs)
-            if !update::on_boot() { RUNNING.store(false, Ordering::SeqCst); return 1; }
+            
             // the update check (vi_radio.toml auto_update / auto_update_rc) on its own thread: nothing waits for it
-            update::launch();
+            
         }
         match scan {
             Scan::Game { base, size, name, sig } => {
@@ -283,7 +284,7 @@ fn start_up() -> u32 { unsafe {
                 if since.elapsed().as_secs() >= 60 {
                     log(&format!("unsupported game build: {name} has other code ({}/{} sites of the Xbox build 1.0.2.1); \
                                   nothing patched, the radio stays as it is", sig.0, sig.1));
-                    update::on_unsupported();
+                    
                     RUNNING.store(false, Ordering::SeqCst);
                     return 1;
                 }
@@ -297,7 +298,7 @@ fn start_up() -> u32 { unsafe {
     log(&format!("image header timestamp {ts:#x}{}", if ts == GAME_TIMESTAMP { "" } else { " (not 1.0.2.1's; edited by the runtime?)" }));
     BUILD_OK.store(true, Ordering::SeqCst);
     let Some(r) = wait_ready(base) else { log("start-up stopped (unload requested or radio object gone)"); RUNNING.store(false, Ordering::SeqCst); return 1; };
-    if !update::on_start() { RUNNING.store(false, Ordering::SeqCst); return 1; }
+    
     let mut s = String::new();
     let _ = write!(s, "radio object {:#x}: stations {} wheel {} current {:#x} radio_on {}", r, game::station_count(r),
                    game::wheel_count(r), game::current_station(r), game::radio_on(r));
@@ -314,7 +315,7 @@ fn start_up() -> u32 { unsafe {
     if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); }
     // the station name, then the text lookup's hook that answers it (and the song names, step 4), then our wheel row
     // that hands its key out
-    setup::write_name(clone + setup::NAME_OFF, "Spotify");
+    setup::write_name(clone + setup::NAME_OFF, "Self Radio");
     let (tbuf, abuf, sgen) = match songs::install(base, clone + setup::NAME_OFF) {
         Ok(x) => x,
         Err(e) => {
@@ -329,7 +330,7 @@ fn start_up() -> u32 { unsafe {
     // item 3: Spotify's audio through the game's wave players (inject.rs; the link lowers Spotify's own output)
     if let Err(e) = inject::install(base, clone) { log(&format!("inject: {e}")); }
     // item 5: the dance follows the Spotify song's tempo (beat.rs captures Spotify's audio, and feeds inject's ring)
-    beat::start();
+    
     // step 3: the wheel icon (embedded PNG, optionally overridden by icon_rgba.bin next to the DLL); 1/2/8 = not there yet.
     // Our slot and texture follow in the loop at the end (icon::keep), once the game's own icons are loaded.
     // (without our row the wheel never asks for our icon: nothing to install)
@@ -348,13 +349,14 @@ fn start_up() -> u32 { unsafe {
     log(&format!("step 2 done: clone {clone:#x}, state file written"));
     // step 5: the Spotify link (play/pause by station, song text, dance gate), in-process. Also without the song text:
     // before v0.3.2-rc.4 a failed songs::install (another mod's hook in the way, issues #8/#10) left the station silent
-    link::start();
+    
     // Spotify's volume back when the game window is closed (close.rs)
-    close::start();
+    
     // self-update from GitHub releases (installed copies only, see update.rs)
-    update::start();
+    
     // from here on: our icon slot (made once the game's station icons are loaded) and the covers in it, until an unload
     // asks us to stop (vi_link_stop -> QUIT)
+    local_player::run(base);
     while !QUIT.load(Ordering::SeqCst) {
         icon::keep(base); // 10 times a second: a new cover goes up within 0.1 s of being read
         #[cfg(feature = "dev")] textlog::drain(false);
