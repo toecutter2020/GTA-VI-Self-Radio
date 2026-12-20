@@ -30,6 +30,7 @@ const ROW_SCAN_SHA256: [u8; 32] = [
 const NO_TEXT: u32 = 0xa4cb4487;
 const ROW_SIZE: usize = 0x18;
 
+pub const EXTRA_NAME_KEYS: [u32; 2] = [0x8bce7131, 0x8bce7132];
 pub const EXTRA_HASH: [u32;2] = [0x8bce7121,0x8bce7122];
 pub static EXTRA: [AtomicUsize;2] = [AtomicUsize::new(0),AtomicUsize::new(0)];
 pub static CLONE: AtomicUsize = AtomicUsize::new(0);
@@ -75,6 +76,22 @@ pub unsafe fn add_station(r: usize) -> Result<usize, String> {
 }
 pub unsafe fn add_extras(r: usize) {
  for i in 0..2 { if let Err(e) = add_one(r, EXTRA_HASH[i], &EXTRA[i]) { log(&format!("extra station {i}: {e}")); } }
+ // The wheel displays these appended slots in reverse order. Swap only our
+ // outer two entries, leaving station identities and audio pointers intact.
+ let wheel = wheel_count(r) as usize;
+ if wheel >= 3 {
+     let l = r + O_LIST;
+     let first = l + 8 * (wheel - 3);
+     let middle = l + 8 * (wheel - 2);
+     let last = l + 8 * (wheel - 1);
+     let a = CLONE.load(Ordering::Acquire);
+     let b = EXTRA[0].load(Ordering::Acquire);
+     let c = EXTRA[1].load(Ordering::Acquire);
+     if a != 0 && b != 0 && c != 0 && rq(first) == a && rq(middle) == b && rq(last) == c {
+         wq(first, c); wq(last, a); set_changed(r);
+         log("custom station wheel order reversed");
+     }
+ }
 }
 unsafe fn add_one(r: usize, hash: u32, target: &AtomicUsize) -> Result<usize,String> {
     if let Some((_, t)) = find_in_list(r, TEMPLATE) { TEMPLATE_AT.store(t, Ordering::SeqCst); }
@@ -136,7 +153,11 @@ unsafe extern "system" fn row_scan(rows: usize, count: u16, hash: u32, out: usiz
         #[cfg(feature = "dev")] ROW_ASKS.fetch_add(1, Ordering::Relaxed);
         copy_row(ours, out); return;
     }
-    if ours != 0 && EXTRA_HASH.contains(&hash) { copy_row(ours,out); wd(out,hash); return; }
+    if ours != 0 {
+        if let Some(i) = EXTRA_HASH.iter().position(|&h| h == hash) {
+            copy_row(ours, out); wd(out, hash); wd(out + 4, EXTRA_NAME_KEYS[i]); return;
+        }
+    }
     wd(out + 4, NO_TEXT);
 }
 

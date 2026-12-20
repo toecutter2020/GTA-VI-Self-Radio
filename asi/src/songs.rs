@@ -54,6 +54,7 @@ static ARTIST_KEY: AtomicUsize = AtomicUsize::new(0);
 static TITLE_OBJ: AtomicUsize = AtomicUsize::new(0);
 static ARTIST_OBJ: AtomicUsize = AtomicUsize::new(0);
 static NAME_OBJ: AtomicUsize = AtomicUsize::new(0);
+static EXTRA_NAME_OBJ: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// The template station's name key (its wheel row's text key; set by setup::install_row): see resolve_hook.
 pub static MODEL_NAME_KEY: AtomicU32 = AtomicU32::new(0);
 pub static TITLE_BUF: AtomicUsize = AtomicUsize::new(0);
@@ -164,8 +165,10 @@ unsafe extern "system" fn artist_stream_key_hook(out: *mut u32, stream: usize) {
 }
 
 unsafe extern "system" fn resolve_hook(ctx: usize, key: u32, flag: usize, out: usize) -> usize {
-    if key == crate::setup::NAME_KEY {
-        let o = NAME_OBJ.load(Ordering::Relaxed);
+    if key == crate::setup::NAME_KEY || crate::setup::EXTRA_NAME_KEYS.contains(&key) {
+        let o = if key == crate::setup::NAME_KEY { NAME_OBJ.load(Ordering::Acquire) }
+            else { crate::setup::EXTRA_NAME_KEYS.iter().position(|&k| k == key)
+                .map_or(0, |i| EXTRA_NAME_OBJ[i].load(Ordering::Acquire)) };
         #[cfg(feature = "dev")] crate::textlog::record(key, o); // research builds: who asks for our name, and when
         if o != 0 {
             // `out`: the asking label's reference to the text block its key was found in. The wheel's label hands its
@@ -242,6 +245,16 @@ pub unsafe fn install(image: usize, name_buf: usize) -> Result<(usize, usize, us
     ARTIST_KEY.store(joaat("vi_radio_song_artist") as usize, Ordering::SeqCst);
     TITLE_OBJ.store(tobj, Ordering::SeqCst); ARTIST_OBJ.store(aobj, Ordering::SeqCst); GEN.store(data + GEN_OFF, Ordering::SeqCst);
     NAME_OBJ.store(nobj, Ordering::SeqCst);
+    // Dedicated immutable text objects and buffers in unused space in the
+    // existing allocation. The song buffers end at +0x500.
+    for (i, name) in ["Vice City Hits", "GTA IV Hits"].iter().enumerate() {
+        let obj = data + 0x50 + i * 0x10;
+        let buf = data + 0x500 + i * BUF_MAX;
+        std::ptr::write_unaligned(obj as *mut usize, vt);
+        std::ptr::write_unaligned((obj + 8) as *mut usize, buf);
+        write_buf(buf, name);
+        EXTRA_NAME_OBJ[i].store(obj, Ordering::Release);
+    }
     // code: trampolines + thunks within rel32 reach of the image
     let page = hook::near_page(image).ok_or("no free page near the image")?;
     let mut at = page;
