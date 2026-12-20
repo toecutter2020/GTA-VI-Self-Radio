@@ -92,6 +92,17 @@ fn tracks(dir: &Path) -> Vec<PathBuf> {
     list.sort(); shuffle(&mut list, None); list
 }
 
+// Decode one upcoming track on a separate COM-initialized worker.
+fn preload(path: PathBuf) -> std::thread::JoinHandle<Result<Vec<f32>, String>> {
+    std::thread::spawn(move || unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| e.to_string())?;
+        // The playback thread keeps Media Foundation started until this worker joins.
+        let result = decode(&path);
+        CoUninitialize();
+        result
+    })
+}
+
 pub fn run(base: usize) {
     let dir = crate::our_dir().join("User Music");
     let _ = std::fs::create_dir_all(&dir);
@@ -103,10 +114,19 @@ pub fn run(base: usize) {
     let mut list = tracks(&dir);
     let (mut idx, mut pos) = (0usize, 0usize);
     let mut pcm = Vec::new();
+    let mut pending: Option<(Vec<PathBuf>, usize, std::thread::JoinHandle<Result<Vec<f32>, String>>)> = None;
+    let mut retired: Vec<std::thread::JoinHandle<Result<Vec<f32>, String>>> = Vec::new();
     let mut last_scan = Instant::now();
     let mut last_hits = crate::inject::HITS.load(Ordering::Relaxed);
     let mut last_play = None::<Instant>;
     while !quit() {
+        // Reap discarded preloads without blocking playback.
+        let mut i = 0;
+        while i < retired.len() {
+            if std::thread::JoinHandle::is_finished(&retired[i]) {
+                let _ = retired.swap_remove(i).join();
+            } else { i += 1; }
+        }
         unsafe { crate::icon::keep(base); }
         let hits = crate::inject::HITS.load(Ordering::Relaxed);
         if hits != last_hits { last_hits = hits; last_play = Some(Instant::now()); }
@@ -118,7 +138,9 @@ pub fn run(base: usize) {
         if !active { crate::inject::local_enable(false); std::thread::sleep(Duration::from_millis(20)); continue; }
         if list.is_empty() && last_scan.elapsed() >= Duration::from_secs(2) { list = tracks(&dir); last_scan = Instant::now(); }
         if list.is_empty() { unsafe { crate::songs::set_song("Add MP3 files to User Music", ""); } std::thread::sleep(Duration::from_millis(200)); continue; }
-        for (t, skip) in skips { if crate::pad::fresh(t) { idx = match skip { crate::pad::Skip::Next => advance(&mut list, idx), crate::pad::Skip::Previous => (idx+list.len()-1)%list.len() }; pcm.clear(); pos=0; } }
+        for (t, skip) in skips { if crate::pad::fresh(t) { idx = match skip { crate::pad::Skip::Next => advance(&mut list, idx), crate::pad::Skip::Previous => (idx+list.len()-1)%list.len() }; pcm.clear(); pos=0;
+            if let Some((_, _, worker)) = pending.take() { retired.push(worker); }
+        } }
         if pcm.is_empty() {
             crate::inject::local_enable(false);
             match unsafe { decode(&list[idx]) } {
@@ -127,13 +149,38 @@ pub fn run(base: usize) {
             }
             continue;
         }
+        if pending.is_none() && retired.is_empty() {
+            let mut next_list = list.clone();
+            let next_idx = advance(&mut next_list, idx);
+            let worker = preload(next_list[next_idx].clone());
+            pending = Some((next_list, next_idx, worker));
+        }
         crate::inject::local_enable(true);
         let n = crate::inject::local_space().min((pcm.len()-pos)/2);
         if n > 0 { crate::inject::local_push(&pcm[pos..pos+n*2]); pos += n*2; }
-        if pos == pcm.len() && crate::inject::local_space() >= 5505 { idx=advance(&mut list, idx); pcm.clear(); pos=0; }
+        if pos == pcm.len() && crate::inject::local_space() >= 5505 {
+            if pending.as_ref().is_some_and(|(_, _, worker)| worker.is_finished()) {
+                let (next_list, next_idx, worker) = pending.take().unwrap();
+                list = next_list; idx = next_idx; pos = 0;
+                match worker.join() {
+                    Ok(Ok(data)) => {
+                        pcm = data;
+                        unsafe { crate::songs::set_song(&list[idx].file_stem().unwrap_or_default().to_string_lossy(), ""); }
+                    }
+                    Ok(Err(e)) => {
+                        crate::log(&format!("local preload: {}: {e}", list[idx].display()));
+                        idx = advance(&mut list, idx); pcm.clear();
+                    }
+                    Err(_) => { pcm.clear(); }
+                }
+            }
+            // If the worker is still decoding, keep polling without restarting it.
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     crate::inject::local_enable(false);
+    if let Some((_, _, worker)) = pending.take() { let _ = worker.join(); }
+    for worker in retired { let _ = worker.join(); }
     let _ = crate::pad::stop();
     unsafe { let _ = MFShutdown(); CoUninitialize(); }
 }
