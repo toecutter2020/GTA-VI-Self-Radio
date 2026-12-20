@@ -111,14 +111,17 @@ pub fn run(base: usize) {
         if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) { crate::log(&format!("local MF: {e}")); CoUninitialize(); return; }
     }
     crate::pad::start();
-    let mut list = tracks(&dir);
+    let dirs = [dir.clone(), dir.join("Vice City Hits"), dir.join("GTA IV Hits")];
+    for d in &dirs { let _ = std::fs::create_dir_all(d); }
+    type Pending = Option<(Vec<PathBuf>, usize, std::thread::JoinHandle<Result<Vec<f32>, String>>)>;
+    let mut states: Vec<(Vec<PathBuf>, usize, usize, Vec<f32>, Pending)> = dirs.iter().map(|d| (tracks(d), 0, 0, Vec::new(), None)).collect();
+    let mut selected = None::<usize>;
+    let mut list = Vec::new();
     let (mut idx, mut pos) = (0usize, 0usize);
     let mut pcm = Vec::new();
     let mut pending: Option<(Vec<PathBuf>, usize, std::thread::JoinHandle<Result<Vec<f32>, String>>)> = None;
     let mut retired: Vec<std::thread::JoinHandle<Result<Vec<f32>, String>>> = Vec::new();
     let mut last_scan = Instant::now();
-    let mut last_hits = crate::inject::HITS.load(Ordering::Relaxed);
-    let mut last_play = None::<Instant>;
     while !quit() {
         // Reap discarded preloads without blocking playback.
         let mut i = 0;
@@ -128,14 +131,27 @@ pub fn run(base: usize) {
             } else { i += 1; }
         }
         unsafe { crate::icon::keep(base); }
-        let hits = crate::inject::HITS.load(Ordering::Relaxed);
-        if hits != last_hits { last_hits = hits; last_play = Some(Instant::now()); }
         let r = crate::game::radio_object(base);
-        let clone = crate::setup::CLONE.load(Ordering::Relaxed);
-        let tuned = r != 0 && clone != 0 && crate::game::radio_on(r) && unsafe { crate::game::player_station(base,r) } == clone;
-        let active = crate::inject::installed() && (tuned || last_play.map_or(false, |t| t.elapsed() < Duration::from_millis(600)));
+        let clones = [crate::setup::CLONE.load(Ordering::Acquire), crate::setup::EXTRA[0].load(Ordering::Acquire), crate::setup::EXTRA[1].load(Ordering::Acquire)];
+        let tuned = if r != 0 && crate::game::radio_on(r) { unsafe { crate::game::player_station(base,r) } } else { 0 };
+        let next = clones.iter().position(|&c| c != 0 && c == tuned).filter(|_| crate::inject::installed());
         let skips = crate::pad::take();
-        if !active { crate::inject::local_enable(false); std::thread::sleep(Duration::from_millis(20)); continue; }
+        if next != selected {
+            crate::inject::local_select(next.map_or(0, |i| clones[i]));
+            if let Some(i) = selected {
+                states[i] = (std::mem::take(&mut list), idx, pos, std::mem::take(&mut pcm), pending.take());
+            }
+            if let Some(i) = next {
+                let state = std::mem::replace(&mut states[i], (Vec::new(),0,0,Vec::new(),None));
+                (list, idx, pos, pcm, pending) = state;
+                if let Some(path) = list.get(idx) { unsafe { crate::songs::set_song(&path.file_stem().unwrap_or_default().to_string_lossy(), ""); } }
+                crate::log(&format!("local station: {}", dirs[i].display()));
+            }
+            selected = next;
+        }
+        let Some(i) = selected else { std::thread::sleep(Duration::from_millis(20)); continue; };
+        if !crate::inject::local_ready() { std::thread::sleep(Duration::from_millis(5)); continue; }
+        let dir = &dirs[i];
         if list.is_empty() && last_scan.elapsed() >= Duration::from_secs(2) { list = tracks(&dir); last_scan = Instant::now(); }
         if list.is_empty() { unsafe { crate::songs::set_song("Add MP3 files to User Music", ""); } std::thread::sleep(Duration::from_millis(200)); continue; }
         for (t, skip) in skips { if crate::pad::fresh(t) { idx = match skip { crate::pad::Skip::Next => advance(&mut list, idx), crate::pad::Skip::Previous => (idx+list.len()-1)%list.len() }; pcm.clear(); pos=0;
@@ -180,6 +196,7 @@ pub fn run(base: usize) {
     }
     crate::inject::local_enable(false);
     if let Some((_, _, worker)) = pending.take() { let _ = worker.join(); }
+    for (_, _, _, _, p) in states { if let Some((_, _, worker)) = p { let _ = worker.join(); } }
     for worker in retired { let _ = worker.join(); }
     let _ = crate::pad::stop();
     unsafe { let _ = MFShutdown(); CoUninitialize(); }

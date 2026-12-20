@@ -78,6 +78,8 @@ static SLOT: AtomicUsize = AtomicUsize::new(0);
 /// gives the station one the first time it plays (0xffff until then, the value unused wave players carry too, so a
 /// copy taken at start-up matched thousands of other wave players and never ours; 2026-12-10).
 static CLONE: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_SELECTED: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_RESET: AtomicBool = AtomicBool::new(false);
 /// The capture thread writes into the ring (our station is on, Spotify is lowered).
 static FEED: AtomicBool = AtomicBool::new(false);
 /// Capture gain: 1/V_LOW while Spotify is lowered, else 1 (f32 bits). Every sample is multiplied by it, times
@@ -317,10 +319,11 @@ fn too_loud(d: &[f32], comp: f32) -> bool { d.iter().fold(0f32, |m, x| m.max(x.a
 /// Build the 256-frame block for one tick from the ring (or silence).
 unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
     let w = W.load(Ordering::Acquire);
+    let reset = LOCAL_RESET.load(Ordering::Acquire);
     let mut r = R.load(Ordering::Relaxed);
     let mut avail = w.wrapping_sub(r);
     let mut ok = false;
-    if !FEED.load(Ordering::Relaxed) || avail > NFR as u32 {
+    if reset || !FEED.load(Ordering::Relaxed) || avail > NFR as u32 {
         r = w; PRIMED.store(false, Ordering::Relaxed);
     } else {
         if avail > HIGH { r = w.wrapping_sub(PREROLL); avail = PREROLL; SKIPS.fetch_add(1, Ordering::Relaxed); }
@@ -352,6 +355,7 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
         NORM_DB.store(want.to_bits(), Ordering::Relaxed); // nothing playing: no ramp to hear
     }
     R.store(r, Ordering::Relaxed);
+    if reset { LOCAL_RESET.store(false, Ordering::Release); }
     let q = w.wrapping_sub(r).min(NFR as u32);
     QUEUED.store(q, Ordering::Relaxed);
     let a = f(&QAVG);
@@ -359,13 +363,21 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
 }
 
 unsafe fn replace(wp: usize) {
-    let clone = CLONE.load(Ordering::Relaxed);
-    if clone == 0 { return; }
-    let target = core::ptr::read_unaligned((clone + ST_SOUND_ID) as *const u16);
-    if target == 0xffff || core::ptr::read_unaligned((wp + WP_SOUND_ID) as *const u16) != target { return; }
+    let sid = core::ptr::read_unaligned((wp + WP_SOUND_ID) as *const u16);
+    if sid == 0xffff { return; }
+    let clones = [CLONE.load(Ordering::Acquire), crate::setup::EXTRA[0].load(Ordering::Acquire), crate::setup::EXTRA[1].load(Ordering::Acquire)];
+    let Some(clone) = clones.into_iter().find(|&c| c != 0 && core::ptr::read_unaligned((c + ST_SOUND_ID) as *const u16) == sid) else { return; };
     let image = IMAGE.load(Ordering::Relaxed);
     let g = rq(image + G_OUT); if g == 0 { return; }
     let ob = rq(g + OUT_BUFS); if ob == 0 { return; }
+    if clone != LOCAL_SELECTED.load(Ordering::Acquire) {
+        let ch = (core::ptr::read_unaligned((wp + WP_CHANNELS) as *const u16) as usize).min(8);
+        for i in 0..ch {
+            let slot = core::ptr::read_unaligned((wp + WP_SLOTS + 2*i) as *const u16);
+            if slot != 0xffff { core::ptr::write_bytes((ob + slot as usize * 0x400) as *mut f32, 0, FRAMES); }
+        }
+        return;
+    }
     let a = rq(image + G_AUDIO); if a == 0 { return; }
     let tick = rd(a + AUDIO_TICK);
     HITS.fetch_add(1, Ordering::Relaxed);
@@ -1024,3 +1036,10 @@ pub(crate) fn local_push(data: &[f32]) {
     }
     W.store(w, Ordering::Release);
 }
+
+pub(crate) fn local_select(clone: usize) {
+    FEED.store(false, Ordering::SeqCst);
+    LOCAL_RESET.store(true, Ordering::Release);
+    LOCAL_SELECTED.store(clone, Ordering::Release);
+}
+pub(crate) fn local_ready() -> bool { !LOCAL_RESET.load(Ordering::Acquire) }

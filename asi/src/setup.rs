@@ -282,3 +282,7 @@ mod tests {
         }
     }
 }
+
+pub fn is_custom(st: usize) -> bool {
+    st != 0 && (st == CLONE.load(Ordering::Acquire) || EXTRA.iter().any(|c| c.load(Ordering::Acquire) == st))
+}

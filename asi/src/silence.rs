@@ -134,3 +134,13 @@ mod tests {
 }
 
 pub unsafe fn guard_extra(hash:u32, clone:usize)->Result<(),String>{ let p=GUARD.load(Ordering::SeqCst); if p==0{return Err("guard unavailable".into());} let i=crate::setup::EXTRA_HASH.iter().position(|&h|h==hash).ok_or("unknown hash")?; std::ptr::write_volatile((p+0x100+8*i) as *mut u64,clone as u64); Ok(()) }
+
+// Only enable extra carriers once the replacement mixer is installed.
+pub fn pass_extras(pass: bool) {
+    let page = GUARD.load(Ordering::SeqCst);
+    if page == 0 { return; }
+    for i in 0..2 {
+        let clone = crate::setup::EXTRA[i].load(Ordering::SeqCst);
+        unsafe { std::ptr::write_volatile((page + 0x100 + 8*i) as *mut u64, if pass { 1 } else { clone as u64 }); }
+    }
+}

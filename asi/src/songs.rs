@@ -93,8 +93,8 @@ unsafe fn ours_tuned() -> bool {
     let clone = crate::setup::CLONE.load(Ordering::Relaxed);
     if clone == 0 { return false; }
     let em = player_emitter(image, r);
-    if em == 0 { return current_station(r) == clone; }
-    let ours = rq(em + EM_STATION) == clone;
+    if em == 0 { return crate::setup::is_custom(current_station(r)); }
+    let ours = crate::setup::is_custom(rq(em + EM_STATION));
     if ours {
         let s = rd(em + EM_STATE);
         if s != 2 { EARLY.fetch_add(1, Ordering::Relaxed); EARLY_STATE.store(s, Ordering::Relaxed); }
