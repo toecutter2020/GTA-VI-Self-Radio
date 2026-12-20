@@ -1,0 +1,34 @@
+name: Build Self Radio
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Build Self Radio
+        working-directory: asi
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force 'dist/User Music' | Out-Null
+          Copy-Item asi/target/release/vi_radio.dll dist/vi_self_radio.asi
+          Copy-Item LICENSE dist/LICENSE.txt
+          'Put MP3 files here. Restart game to refresh the playlist.' | Set-Content 'dist/User Music/README.txt'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GTA-VI-Self-Radio-test
+          path: dist/
