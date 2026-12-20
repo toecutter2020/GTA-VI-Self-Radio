@@ -57,10 +57,39 @@ unsafe fn decode(path: &Path) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
+// RandomState supplies a fresh, OS-seeded hash state for each shuffle.
+fn shuffle(list: &mut [PathBuf], previous: Option<&Path>) {
+    use std::hash::{BuildHasher, Hasher};
+    let seed = std::collections::hash_map::RandomState::new();
+    let mut counter = 0u64;
+    for i in (1..list.len()).rev() {
+        let bound = (i + 1) as u64;
+        let threshold = bound.wrapping_neg() % bound;
+        let j = loop {
+            let mut h = seed.build_hasher();
+            h.write_u64(counter);
+            counter = counter.wrapping_add(1);
+            let x = h.finish();
+            if x >= threshold { break (x % bound) as usize; }
+        };
+        list.swap(i, j);
+    }
+    if list.len() > 1 && previous.is_some_and(|p| list[0].as_path() == p) {
+        list.swap(0, 1);
+    }
+}
+
+fn advance(list: &mut [PathBuf], idx: usize) -> usize {
+    if idx + 1 < list.len() { return idx + 1; }
+    let previous = list[idx].clone();
+    shuffle(list, Some(&previous));
+    0
+}
+
 fn tracks(dir: &Path) -> Vec<PathBuf> {
     let mut list: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok)
         .map(|e| e.path()).filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()).map_or(false, |s| s.eq_ignore_ascii_case("mp3"))).collect();
-    list.sort(); list
+    list.sort(); shuffle(&mut list, None); list
 }
 
 pub fn run(base: usize) {
@@ -89,19 +118,19 @@ pub fn run(base: usize) {
         if !active { crate::inject::local_enable(false); std::thread::sleep(Duration::from_millis(20)); continue; }
         if list.is_empty() && last_scan.elapsed() >= Duration::from_secs(2) { list = tracks(&dir); last_scan = Instant::now(); }
         if list.is_empty() { unsafe { crate::songs::set_song("Add MP3 files to User Music", ""); } std::thread::sleep(Duration::from_millis(200)); continue; }
-        for (t, skip) in skips { if crate::pad::fresh(t) { idx = match skip { crate::pad::Skip::Next => (idx+1)%list.len(), crate::pad::Skip::Previous => (idx+list.len()-1)%list.len() }; pcm.clear(); pos=0; } }
+        for (t, skip) in skips { if crate::pad::fresh(t) { idx = match skip { crate::pad::Skip::Next => advance(&mut list, idx), crate::pad::Skip::Previous => (idx+list.len()-1)%list.len() }; pcm.clear(); pos=0; } }
         if pcm.is_empty() {
             crate::inject::local_enable(false);
             match unsafe { decode(&list[idx]) } {
                 Ok(data) => { pcm=data; pos=0; unsafe { crate::songs::set_song(&list[idx].file_stem().unwrap_or_default().to_string_lossy(), ""); } }
-                Err(e) => { crate::log(&format!("local: {}: {e}", list[idx].display())); idx=(idx+1)%list.len(); std::thread::sleep(Duration::from_millis(250)); continue; }
+                Err(e) => { crate::log(&format!("local: {}: {e}", list[idx].display())); idx=advance(&mut list, idx); std::thread::sleep(Duration::from_millis(250)); continue; }
             }
             continue;
         }
         crate::inject::local_enable(true);
         let n = crate::inject::local_space().min((pcm.len()-pos)/2);
         if n > 0 { crate::inject::local_push(&pcm[pos..pos+n*2]); pos += n*2; }
-        if pos == pcm.len() && crate::inject::local_space() >= 5505 { idx=(idx+1)%list.len(); pcm.clear(); pos=0; }
+        if pos == pcm.len() && crate::inject::local_space() >= 5505 { idx=advance(&mut list, idx); pcm.clear(); pos=0; }
         std::thread::sleep(Duration::from_millis(5));
     }
     crate::inject::local_enable(false);
