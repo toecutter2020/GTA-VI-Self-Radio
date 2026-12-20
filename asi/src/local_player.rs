@@ -78,7 +78,7 @@ pub fn run(base: usize) {
     let mut last_hits = crate::inject::HITS.load(Ordering::Relaxed);
     let mut last_play = None::<Instant>;
     while !quit() {
-        crate::icon::keep(base);
+        unsafe { crate::icon::keep(base); }
         let hits = crate::inject::HITS.load(Ordering::Relaxed);
         if hits != last_hits { last_hits = hits; last_play = Some(Instant::now()); }
         let r = crate::game::radio_object(base);
